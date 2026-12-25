@@ -5584,6 +5584,9 @@ struct cgroup_subsys memory_cgrp_subsys = {
  * between cgroups within a subtree of the hierarchy that is limited by
  * memory.high or memory.max.
  *
+ * When mounted with memory_recursiveprot on cgroup v2, protection applies
+ * recursively to subtrees under a protected ancestor below @root.
+ *
  * For example, given cgroup A with children B and C:
  *
  *    A
@@ -5612,8 +5615,18 @@ bool mem_cgroup_low(struct mem_cgroup *root, struct mem_cgroup *memcg)
 	if (memcg == root)
 		return false;
 
+	if (cgroup_subsys_on_dfl(memory_cgrp_subsys) &&
+	    (cgrp_dfl_root.flags & CGRP_ROOT_MEMORY_RECURSIVEPROT)) {
+		struct mem_cgroup *parent;
+
+		while ((parent = parent_mem_cgroup(memcg)) && parent != root)
+			memcg = parent;
+
+		return page_counter_read(&memcg->memory) < READ_ONCE(memcg->low);
+	}
+
 	for (; memcg != root; memcg = parent_mem_cgroup(memcg)) {
-		if (page_counter_read(&memcg->memory) >= memcg->low)
+		if (page_counter_read(&memcg->memory) >= READ_ONCE(memcg->low))
 			return false;
 	}
 
