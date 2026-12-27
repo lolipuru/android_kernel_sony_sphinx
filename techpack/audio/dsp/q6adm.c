@@ -2931,12 +2931,6 @@ int adm_open(int port_id, int path, int rate, int channel_mode, int topology,
 		 __func__, port_id, path, rate, channel_mode, perf_mode,
 		 topology);
 
-	if (path == ADM_PATH_PLAYBACK || app_type == APPTYPE_GENERAL_PLAYBACK ||
-	    app_type == APPTYPE_SYSTEM_SOUNDS) {
-		pr_info("%s: Force 24-bits audio for APPTYPE 0x%x\n", __func__, app_type);
-		bit_width = 24;
-	}
-
 #ifdef CONFIG_FORCE_24BIT_COPP
 	if ((topology == ADM_CMD_COPP_OPENOPOLOGY_ID_SPEAKER_STEREO_AUDIO_COPP_SOMC_HP) &&
 		(app_type == APPTYPE_GENERAL_PLAYBACK)) {
