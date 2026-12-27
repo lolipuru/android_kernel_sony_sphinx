@@ -225,6 +225,7 @@ struct qti_hap_chip {
 	struct dentry			*hap_debugfs;
 	struct notifier_block		twm_nb;
 	spinlock_t			bus_lock;
+	spinlock_t			state_lock;
 	ktime_t				last_sc_time;
 	int				play_irq;
 	int				sc_irq;
@@ -236,6 +237,8 @@ struct qti_hap_chip {
 	bool				vdd_enabled;
 	bool				twm_state;
 	bool				haptics_ext_pin_twm;
+	bool				audio_active;
+	bool				tactile_active;
 	int				play_mode;
 };
 
@@ -622,8 +625,8 @@ static int qti_haptics_default_mode(struct qti_hap_chip *chip)
 	struct qti_hap_config *config = &chip->config;
 
 	addr = REG_HAP_SEL;
-	mask = HAP_WF_SOURCE_MASK;
-	val = 0x20;
+	mask = HAP_WF_SOURCE_MASK | HAP_WF_TRIGGER_BIT;
+	val = HAP_WF_SOURCE_AUDIO;
 	rc = qti_haptics_masked_write(chip, addr, mask, val);
 	if (rc < 0) {
 		dev_err(chip->dev, "set HAP_SEL failed, rc=%d\n", rc);
@@ -646,6 +649,37 @@ static int qti_haptics_default_mode(struct qti_hap_chip *chip)
 
 err:
 	return rc;
+}
+
+static void qti_haptics_restore_audio_mode(struct qti_hap_chip *chip,
+					   bool cycle_en)
+{
+	if (chip->perm_disable)
+		return;
+
+	if (cycle_en)
+		qti_haptics_module_en(chip, false);
+
+	qti_haptics_brake_enable(chip, false);
+	qti_haptics_lra_auto_res_enable(chip, false);
+	qti_haptics_default_mode(chip);
+	if (chip->audio_active)
+		qti_haptics_module_en(chip, true);
+}
+
+static void qti_haptics_schedule_disable_timer(struct qti_hap_chip *chip)
+{
+	int delay_us;
+
+	if (chip->play.effect)
+		delay_us = chip->play.effect->play_rate_us;
+	else
+		delay_us = chip->config.play_rate_us;
+
+	delay_us += HAP_DISABLE_DELAY_USEC;
+	hrtimer_start(&chip->hap_disable_timer,
+		      ktime_set(0, delay_us * NSEC_PER_USEC),
+		      HRTIMER_MODE_REL);
 }
 
 #define HAP_CLEAR_PLAYING_RATE_US	15
@@ -805,6 +839,7 @@ static irqreturn_t qti_haptics_play_irq_handler(int irq, void *data)
 	struct qti_hap_chip *chip = (struct qti_hap_chip *)data;
 	struct qti_hap_play_info *play = &chip->play;
 	struct qti_hap_effect *effect = play->effect;
+	unsigned long flags;
 	int rc;
 
 	dev_dbg(chip->dev, "play_irq triggered\n");
@@ -814,6 +849,7 @@ static irqreturn_t qti_haptics_play_irq_handler(int irq, void *data)
 
 	if (play->playing_pos == effect->pattern_length) {
 		dev_dbg(chip->dev, "waveform playing done\n");
+		spin_lock_irqsave(&chip->state_lock, flags);
 		if (chip->play_irq_en) {
 			disable_irq_nosync(chip->play_irq);
 			chip->play_irq_en = false;
@@ -821,6 +857,7 @@ static irqreturn_t qti_haptics_play_irq_handler(int irq, void *data)
 
 		/* Clear PLAY after all pattern bytes are queued */
 		qti_haptics_play(chip, false);
+		spin_unlock_irqrestore(&chip->state_lock, flags);
 
 		goto handled;
 	}
@@ -912,6 +949,8 @@ static int qti_haptics_upload_effect(struct input_dev *dev,
 	s16 level, data[CUSTOM_DATA_LEN];
 	ktime_t rem;
 	s64 time_us;
+	unsigned long flags;
+	bool entered_tactile = false;
 
 	if (hrtimer_active(&chip->hap_disable_timer)) {
 		rem = hrtimer_get_remaining(&chip->hap_disable_timer);
@@ -920,6 +959,9 @@ static int qti_haptics_upload_effect(struct input_dev *dev,
 				time_us);
 		usleep_range(time_us, time_us + 100);
 	}
+
+	hrtimer_cancel(&chip->stop_timer);
+	hrtimer_cancel(&chip->hap_disable_timer);
 
 	switch (effect->type) {
 	case FF_CONSTANT:
@@ -930,11 +972,22 @@ static int qti_haptics_upload_effect(struct input_dev *dev,
 		dev_dbg(chip->dev, "upload constant effect, length = %dus, vmax_mv=%d\n",
 				play->length_us, play->vmax_mv);
 
+		spin_lock_irqsave(&chip->state_lock, flags);
+		if (chip->play_irq_en) {
+			disable_irq_nosync(chip->play_irq);
+			chip->play_irq_en = false;
+		}
+		if (!chip->tactile_active && chip->audio_active)
+			qti_haptics_module_en(chip, false);
+		chip->tactile_active = true;
+		entered_tactile = true;
+		spin_unlock_irqrestore(&chip->state_lock, flags);
+
 		rc = qti_haptics_load_constant_waveform(chip);
 		if (rc < 0) {
 			dev_err(chip->dev, "Play constant waveform failed, rc=%d\n",
 					rc);
-			return rc;
+			goto err_restore;
 		}
 		break;
 
@@ -968,11 +1021,23 @@ static int qti_haptics_upload_effect(struct input_dev *dev,
 
 		dev_dbg(chip->dev, "upload effect %d, vmax_mv=%d\n",
 				chip->predefined[i].id, play->vmax_mv);
+
+		spin_lock_irqsave(&chip->state_lock, flags);
+		if (chip->play_irq_en) {
+			disable_irq_nosync(chip->play_irq);
+			chip->play_irq_en = false;
+		}
+		if (!chip->tactile_active && chip->audio_active)
+			qti_haptics_module_en(chip, false);
+		chip->tactile_active = true;
+		entered_tactile = true;
+		spin_unlock_irqrestore(&chip->state_lock, flags);
+
 		rc = qti_haptics_load_predefined_effect(chip, i);
 		if (rc < 0) {
 			dev_err(chip->dev, "Play predefined effect %d failed, rc=%d\n",
 					chip->predefined[i].id, rc);
-			return rc;
+			goto err_restore;
 		}
 
 		get_play_length(play, &play->length_us);
@@ -987,8 +1052,10 @@ static int qti_haptics_upload_effect(struct input_dev *dev,
 		 * send stop playing command after it's done.
 		 */
 		if (copy_to_user(effect->u.periodic.custom_data, data,
-					sizeof(s16) * CUSTOM_DATA_LEN))
-			return -EFAULT;
+					sizeof(s16) * CUSTOM_DATA_LEN)) {
+			rc = -EFAULT;
+			goto err_restore;
+		}
 		break;
 
 	default:
@@ -1002,36 +1069,61 @@ static int qti_haptics_upload_effect(struct input_dev *dev,
 		if (rc < 0) {
 			dev_err(chip->dev, "Enable VDD supply failed, rc=%d\n",
 					rc);
-			return rc;
+			goto err_restore;
 		}
 		chip->vdd_enabled = true;
 	}
 
 	return 0;
+
+err_restore:
+	if (entered_tactile) {
+		spin_lock_irqsave(&chip->state_lock, flags);
+		chip->tactile_active = false;
+		if (chip->audio_active)
+			qti_haptics_restore_audio_mode(chip, true);
+		spin_unlock_irqrestore(&chip->state_lock, flags);
+	}
+	return rc;
 }
 
 static int qti_haptics_playback(struct input_dev *dev, int effect_id, int val)
 {
 	struct qti_hap_chip *chip = input_get_drvdata(dev);
 	struct qti_hap_play_info *play = &chip->play;
-	s64 secs;
-	unsigned long nsecs;
+	s64 secs, fallback_us;
+	unsigned long nsecs, flags;
 	int rc = 0;
 
 	dev_dbg(chip->dev, "playback, val = %d\n", val);
+	hrtimer_cancel(&chip->stop_timer);
+	hrtimer_cancel(&chip->hap_disable_timer);
+
+	spin_lock_irqsave(&chip->state_lock, flags);
 	if (!!val) {
+		chip->tactile_active = true;
 		rc = qti_haptics_module_en(chip, true);
 		if (rc < 0)
-			return rc;
+			goto out;
 
 		rc = qti_haptics_play(chip, true);
 		if (rc < 0)
-			return rc;
+			goto out;
 
 		if (play->playing_pattern) {
 			if (!chip->play_irq_en) {
 				enable_irq(chip->play_irq);
 				chip->play_irq_en = true;
+			}
+			if (play->length_us > 0) {
+				fallback_us = (s64)play->length_us +
+					      play->length_us / 10 + 10000;
+				secs = fallback_us / USEC_PER_SEC;
+				nsecs = (fallback_us % USEC_PER_SEC) *
+					NSEC_PER_USEC;
+				hrtimer_start(&chip->stop_timer,
+					      ktime_set(secs, nsecs),
+					      HRTIMER_MODE_REL);
 			}
 		} else {
 			if (chip->play_irq_en) {
@@ -1048,21 +1140,28 @@ static int qti_haptics_playback(struct input_dev *dev, int effect_id, int val)
 		play->length_us = 0;
 		rc = qti_haptics_play(chip, false);
 		if (rc < 0)
-			return rc;
+			goto out;
 
 		if (chip->play_irq_en) {
 			disable_irq_nosync(chip->play_irq);
 			chip->play_irq_en = false;
 		}
+		qti_haptics_schedule_disable_timer(chip);
 	}
 
+out:
+	spin_unlock_irqrestore(&chip->state_lock, flags);
 	return rc;
 }
 
 static int qti_haptics_erase(struct input_dev *dev, int effect_id)
 {
 	struct qti_hap_chip *chip = input_get_drvdata(dev);
-	int delay_us, rc = 0;
+	unsigned long flags;
+	int rc = 0;
+
+	hrtimer_cancel(&chip->stop_timer);
+	hrtimer_cancel(&chip->hap_disable_timer);
 
 	if (chip->vdd_supply && chip->vdd_enabled) {
 		rc = regulator_disable(chip->vdd_supply);
@@ -1074,21 +1173,21 @@ static int qti_haptics_erase(struct input_dev *dev, int effect_id)
 		chip->vdd_enabled = false;
 	}
 
-	rc = qti_haptics_clear_settings(chip);
-	if (rc < 0) {
-		dev_err(chip->dev, "clear setting failed, rc=%d\n", rc);
-		return rc;
+	spin_lock_irqsave(&chip->state_lock, flags);
+	if (chip->play_irq_en) {
+		disable_irq_nosync(chip->play_irq);
+		chip->play_irq_en = false;
 	}
+	chip->tactile_active = true;
+	spin_unlock_irqrestore(&chip->state_lock, flags);
 
-	if (chip->play.effect)
-		delay_us = chip->play.effect->play_rate_us;
-	else
-		delay_us = chip->config.play_rate_us;
+	rc = qti_haptics_clear_settings(chip);
+	if (rc < 0)
+		dev_err(chip->dev, "clear setting failed, rc=%d\n", rc);
 
-	delay_us += HAP_DISABLE_DELAY_USEC;
-	hrtimer_start(&chip->hap_disable_timer,
-			ktime_set(0, delay_us * NSEC_PER_USEC),
-			HRTIMER_MODE_REL);
+	spin_lock_irqsave(&chip->state_lock, flags);
+	qti_haptics_schedule_disable_timer(chip);
+	spin_unlock_irqrestore(&chip->state_lock, flags);
 
 	return rc;
 }
@@ -1249,12 +1348,20 @@ static enum hrtimer_restart qti_hap_stop_timer(struct hrtimer *timer)
 {
 	struct qti_hap_chip *chip = container_of(timer, struct qti_hap_chip,
 			stop_timer);
+	unsigned long flags;
 	int rc;
 
+	spin_lock_irqsave(&chip->state_lock, flags);
 	chip->play.length_us = 0;
+	if (chip->play_irq_en) {
+		disable_irq_nosync(chip->play_irq);
+		chip->play_irq_en = false;
+	}
 	rc = qti_haptics_play(chip, false);
 	if (rc < 0)
 		dev_err(chip->dev, "Stop playing failed, rc=%d\n", rc);
+	qti_haptics_schedule_disable_timer(chip);
+	spin_unlock_irqrestore(&chip->state_lock, flags);
 
 	return HRTIMER_NORESTART;
 }
@@ -1263,12 +1370,20 @@ static enum hrtimer_restart qti_hap_disable_timer(struct hrtimer *timer)
 {
 	struct qti_hap_chip *chip = container_of(timer, struct qti_hap_chip,
 			hap_disable_timer);
+	unsigned long flags;
 	int rc;
 
-	rc = qti_haptics_module_en(chip, false);
-	if (rc < 0)
-		dev_err(chip->dev, "Disable haptics module failed, rc=%d\n",
-				rc);
+	spin_lock_irqsave(&chip->state_lock, flags);
+	chip->tactile_active = false;
+	if (chip->audio_active && !chip->perm_disable) {
+		qti_haptics_restore_audio_mode(chip, true);
+	} else {
+		rc = qti_haptics_module_en(chip, false);
+		if (rc < 0)
+			dev_err(chip->dev, "Disable haptics module failed, rc=%d\n",
+					rc);
+	}
+	spin_unlock_irqrestore(&chip->state_lock, flags);
 
 	return HRTIMER_NORESTART;
 }
@@ -1998,21 +2113,35 @@ static ssize_t qti_haptics_store_activate(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
 	struct qti_hap_chip *chip = dev_get_drvdata(dev);
+	unsigned long flags;
+	bool was_active;
 	u32 val;
 	int rc;
 
 	rc = kstrtouint(buf, 0, &val);
-
 	if (rc < 0)
 		return rc;
 
 	if (val != 0 && val != 1)
 		return count;
 
-	if (val)
-	qti_haptics_module_en(chip, true);
-	else
-	qti_haptics_module_en(chip, false);
+	spin_lock_irqsave(&chip->state_lock, flags);
+	if (val) {
+		was_active = chip->audio_active;
+		chip->audio_active = true;
+		if (!chip->tactile_active && !chip->perm_disable) {
+			if (!was_active || chip->play_mode != 1)
+				qti_haptics_restore_audio_mode(chip,
+						chip->play_mode != 1);
+			else
+				qti_haptics_module_en(chip, true);
+		}
+	} else {
+		chip->audio_active = false;
+		if (!chip->tactile_active)
+			qti_haptics_module_en(chip, false);
+	}
+	spin_unlock_irqrestore(&chip->state_lock, flags);
 
 	return count;
 }
@@ -2054,6 +2183,7 @@ static int qti_haptics_probe(struct platform_device *pdev)
 	}
 
 	spin_lock_init(&chip->bus_lock);
+	spin_lock_init(&chip->state_lock);
 
 	rc = qti_haptics_hw_init(chip);
 	if (rc < 0) {
@@ -2162,6 +2292,8 @@ static int qti_haptics_remove(struct platform_device *pdev)
 #ifdef CONFIG_DEBUG_FS
 	debugfs_remove_recursive(chip->hap_debugfs);
 #endif
+	hrtimer_cancel(&chip->stop_timer);
+	hrtimer_cancel(&chip->hap_disable_timer);
 	input_ff_destroy(chip->input_dev);
 	qpnp_misc_twm_notifier_unregister(&chip->twm_nb);
 	dev_set_drvdata(chip->dev, NULL);
@@ -2172,11 +2304,19 @@ static int qti_haptics_remove(struct platform_device *pdev)
 static void qti_haptics_shutdown(struct platform_device *pdev)
 {
 	struct qti_hap_chip *chip = dev_get_drvdata(&pdev->dev);
+	unsigned long flags;
 	int rc;
 
 	dev_dbg(chip->dev, "Shutdown!\n");
 
+	hrtimer_cancel(&chip->stop_timer);
+	hrtimer_cancel(&chip->hap_disable_timer);
+
+	spin_lock_irqsave(&chip->state_lock, flags);
+	chip->audio_active = false;
+	chip->tactile_active = false;
 	qti_haptics_module_en(chip, false);
+	spin_unlock_irqrestore(&chip->state_lock, flags);
 
 	if (chip->vdd_supply && chip->vdd_enabled) {
 		rc = regulator_disable(chip->vdd_supply);
